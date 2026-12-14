@@ -19,8 +19,8 @@ free and local in Docker. No cloud account, no API keys.
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1. Foundation | Docker, Postgres + Olist load, app simulator, CI | ✅ this PR |
-| 2. Ingestion | Debezium CDC → Redpanda → Iceberg bronze; incremental doc ingestion | ⏳ |
+| 1. Foundation | Docker, Postgres + Olist load, app simulator, CI | ✅ |
+| 2. Ingestion | Debezium CDC → Kafka → Iceberg bronze; incremental doc ingestion | 🚧 CDC into Kafka done; bronze sink and doc ingestion next |
 | 3. Transformation | dbt silver/gold, tests, data contracts, semantic metrics layer | ⏳ |
 | 4. AI data layer | Parsing, PII redaction, chunking, embeddings (LanceDB), delete propagation | ⏳ |
 | 5. Serving | MCP server + agent with access control | ⏳ |
@@ -45,11 +45,11 @@ flowchart LR
 
     subgraph ingest["Ingestion"]
         DBZ["Debezium<br/>(CDC)"]
-        RP[["Redpanda"]]
+        RP[["Kafka<br/>(KRaft)"]]
         WATCH["Doc watcher"]
     end
 
-    subgraph lake["Lakehouse (MinIO + Iceberg)"]
+    subgraph lake["Lakehouse (SeaweedFS + Iceberg)"]
         BR["Bronze<br/>raw change events"]
         SV["Silver<br/>cleaned, conformed"]
         GD["Gold<br/>metrics & marts"]
@@ -76,7 +76,7 @@ flowchart LR
     AGENT -. traces & feedback .-> BR
 
     classDef done fill:#d4edda,stroke:#28a745;
-    class SIM,PG done;
+    class SIM,PG,DBZ,RP done;
 ```
 
 Undercurrents across every stage: **Dagster** orchestration, **data contracts and dbt tests**,
@@ -88,8 +88,8 @@ SLAs, quality scores on every agent answer).
 | Layer | Tool |
 |---|---|
 | Operational DB | PostgreSQL 16 (logical replication on) |
-| CDC & streaming | Debezium, Redpanda |
-| Object storage & table format | MinIO (S3 API), Apache Iceberg |
+| CDC & streaming | Debezium (Kafka Connect), Apache Kafka (KRaft), Kafbat Kafka UI |
+| Object storage & table format | SeaweedFS (S3 API), Apache Iceberg (REST catalog) |
 | Query & transform | DuckDB (Trino optional), dbt |
 | Orchestration | Dagster |
 | Vectors & AI | LanceDB, Ollama (`nomic-embed-text` + a small Llama/Qwen model) |
@@ -104,9 +104,9 @@ Snowflake can be added later as another target without rewriting the pipeline.
 
 1. **Generate.** The simulator replays real Olist orders into Postgres as live inserts and updates.
    New policy docs land in a folder.
-2. **Ingest.** Debezium streams row changes into Redpanda; a watcher detects new, changed and
+2. **Ingest.** Debezium streams row changes into Kafka; a watcher detects new, changed and
    deleted documents.
-3. **Store.** Everything lands raw in Iceberg tables on MinIO (bronze).
+3. **Store.** Everything lands raw in Iceberg tables on SeaweedFS (bronze).
 4. **Transform.** dbt models silver and gold (revenue, late deliveries, refund rate). Documents are
    parsed, PII-redacted, chunked and embedded into LanceDB.
 5. **Serve.** An MCP server exposes three tools to an agent: search docs, query metrics, and look up
@@ -133,7 +133,7 @@ Datasets are downloaded at runtime and **never committed**. Olist is licensed CC
 | Schema | Purpose |
 |---|---|
 | `olist_source` | The nine Olist CSVs loaded as-is (column names and quirks preserved). Read-only history. |
-| `shop` | The marketplace's operational database: clean names, FKs, checks, `created_at` / `updated_at`. The simulator writes here; Phase 2 captures it with CDC. |
+| `shop` | The marketplace's operational database: clean names, FKs, checks, `created_at` / `updated_at`. The simulator writes here; Debezium captures every change to it. |
 | `sim` | The simulator's checkpoint. Not captured. |
 
 `shop` is CDC-ready from day one: `wal_level=logical`, `REPLICA IDENTITY FULL` on every table (so
@@ -179,6 +179,22 @@ How it behaves:
   today (useful for freshness SLAs in Phase 6).
 - **Gap skipping.** Olist has months with no orders in 2016; the clock jumps over them.
 
+## Phase 2: ingestion (in progress)
+
+Every committed change to `shop` streams through Debezium into Kafka, one topic per table
+(`contextforge.shop.orders`, ...), keyed by primary key so changes to a row stay in order.
+
+| Piece | Details |
+|---|---|
+| Debezium connector `shop-cdc` | Reads the existing `contextforge_cdc` publication through `pgoutput` and never creates or alters it. Registered by `contextforge register-cdc`, which also creates a dedicated `debezium` login (replication + read-only on `shop`). |
+| Snapshot | Sellers, products and categories are loaded before CDC starts, so the initial snapshot emits them as `op = r`. |
+| Message format | Plain JSON without a schema registry. Prices arrive as decimal strings. `TRUNCATE` (from `simulate --reset`) is kept in the stream. |
+| WAL safety | `max_slot_wal_keep_size=2GB` stops a forgotten replication slot from filling the disk. `contextforge cdc-status` shows how far behind the slot is. |
+| Lakehouse services | SeaweedFS (S3 API, bucket `lakehouse`) and an Iceberg REST catalog are running; the bronze sink that fills them is next. |
+
+Local UIs: Kafka UI at <http://localhost:8080>, Kafka Connect REST at <http://localhost:8083>,
+Iceberg REST at <http://localhost:8181/v1/config>.
+
 ---
 
 ## Quick start
@@ -189,7 +205,8 @@ Prerequisites: Docker, Python 3.11+, and [uv](https://docs.astral.sh/uv/) (or pl
 git clone https://github.com/anand25116/contextforge.git && cd contextforge
 cp .env.example .env
 make install          # .venv with the CLI and dev tools
-make up               # Postgres 16 with logical replication
+make up-lake          # Postgres, Kafka, Debezium, Kafka UI, SeaweedFS, Iceberg catalog
+                      # (or `make up` for Postgres alone)
 ```
 
 **Get the data**, one of:
@@ -210,9 +227,14 @@ make sample
 
 ```bash
 make load             # COPY CSVs into olist_source, seed sellers/products into shop
+make cdc              # register the Debezium connector (before simulating!)
 make simulate         # start the simulator container (1 simulated hour per second)
 make status           # row counts + replay clock
+make cdc-status       # connector state + replication slot lag
 ```
+
+Register CDC before the first replay: changes made while no connector is attached reach
+Kafka only as their final state (via the snapshot), not as a history of updates.
 
 Or drive it from the host CLI:
 
@@ -241,7 +263,8 @@ CONTEXTFORGE_TEST_DATABASE_URL=postgresql://contextforge:contextforge@localhost:
 ```
 
 CI (GitHub Actions) runs lint, unit and integration tests against Postgres 16 on Python
-3.11–3.13, builds the Docker image, and smoke-tests the full stack (generate → load → replay).
+3.11–3.13, builds the Docker image, and runs the full stack end to end (generate → load →
+register CDC → replay), checking that every `shop` change reached Kafka.
 
 ```
 contextforge/
@@ -250,6 +273,7 @@ contextforge/
 │   ├── db.py               # connections, idempotent schema bootstrap
 │   ├── sql/                # DDL (also mounted into Postgres' initdb)
 │   ├── ingest/             # Kaggle download, CSV validation, COPY loader, sample generator
+│   ├── cdc/                # Debezium connector config, Kafka Connect client, CDC role
 │   └── simulator/          # lifecycle rules (pure), source reader, writer, replay engine
 ├── tests/{unit,integration}/
 ├── docker-compose.yml

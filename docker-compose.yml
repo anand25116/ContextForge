@@ -1,8 +1,13 @@
-# ContextForge local stack. Everything is free and runs on your machine.
+# ContextForge local stack. Everything is free, open source and runs on your machine.
 #
-#   docker compose up -d postgres                 # Phase 1: the operational database
-#   docker compose --profile load run --rm loader # load Olist CSVs from ./data/raw/olist
-#   docker compose --profile sim up -d simulator  # replay orders as live traffic
+#   docker compose up -d postgres                                # Phase 1: operational DB
+#   docker compose --profile lake up -d --wait                   # Phase 2: Kafka, Debezium, lakehouse
+#   docker compose --profile load run --rm loader                # load Olist CSVs from ./data/raw/olist
+#   docker compose --profile load run --rm loader register-cdc   # start capturing the shop schema
+#   docker compose --profile sim up -d simulator                 # replay orders as live traffic
+#
+# Register CDC *before* simulating: changes made while no connector is attached reach Kafka
+# only as their final state (via the initial snapshot), not as a history of updates.
 #
 # Services for later phases are listed at the bottom and get added as each phase lands.
 
@@ -13,6 +18,10 @@ x-app: &app
   image: contextforge:dev
   environment:
     DATABASE_URL: postgresql://${POSTGRES_USER:-contextforge}:${POSTGRES_PASSWORD:-contextforge}@postgres:5432/${POSTGRES_DB:-contextforge}
+    KAFKA_CONNECT_URL: http://connect:8083
+    CDC_DATABASE_HOST: postgres
+    CDC_DB_USER: ${CDC_DB_USER:-debezium}
+    CDC_DB_PASSWORD: ${CDC_DB_PASSWORD:-debezium}
   volumes:
     - ./data:/app/data
   depends_on:
@@ -27,7 +36,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-contextforge}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-contextforge}
       POSTGRES_DB: ${POSTGRES_DB:-contextforge}
-    # Logical decoding is on from day one so Debezium (Phase 2) can attach without a restart.
+    # Logical decoding is on from day one so Debezium can attach without a restart.
     command:
       - postgres
       - -c
@@ -36,6 +45,9 @@ services:
       - max_replication_slots=10
       - -c
       - max_wal_senders=10
+      # A stopped connector's slot pins WAL; cap it so a forgotten slot can't fill the disk.
+      - -c
+      - max_slot_wal_keep_size=2GB
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -63,8 +75,172 @@ services:
     restart: unless-stopped
     stop_grace_period: 10s
 
+  # --- Phase 2: ingestion (profile "lake") ----------------------------------------------
+
+  # Single-node Apache Kafka in KRaft mode (no ZooKeeper). Containers use kafka:9092;
+  # the host uses localhost:29092.
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: contextforge-kafka
+    profiles: ["lake"]
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw  # any base64 UUID; fixed so the volume stays valid
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:${KAFKA_PORT:-29092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_NUM_PARTITIONS: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx768m
+    ports:
+      - "${KAFKA_PORT:-29092}:29092"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  # Kafka Connect with the Debezium Postgres connector. The connector itself is registered
+  # by `contextforge register-cdc`; Connect keeps its config and offsets in Kafka topics.
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    container_name: contextforge-connect
+    profiles: ["lake"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: contextforge-connect
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      HEAP_OPTS: -Xms256m -Xmx1g
+    ports:
+      - "${CONNECT_PORT:-8083}:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8083/ >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+  # Kafbat Kafka UI: browse topics, messages and the Debezium connector at localhost:8080.
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.1
+    container_name: contextforge-kafka-ui
+    profiles: ["lake"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: contextforge
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+    ports:
+      - "${KAFKA_UI_PORT:-8080}:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # SeaweedFS: S3-compatible object storage for the lakehouse (Apache 2.0). One process runs
+  # the master, volume server, filer and S3 gateway. Access keys come from .env.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.57
+    container_name: contextforge-seaweedfs
+    profiles: ["lake"]
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-contextforge}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-contextforge-secret}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        printf '{"identities":[{"name":"contextforge","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","List","Tagging","Write"]}]}' "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY" > /tmp/s3.json
+        exec weed server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=1024 -volume.max=0 -s3 -s3.port=8333 -s3.config=/tmp/s3.json
+    ports:
+      - "${S3_PORT:-8333}:8333"
+    volumes:
+      - seaweeddata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9333/cluster/status >/dev/null && wget -qO- http://localhost:8888/ >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  # One-shot: create the lakehouse bucket if it doesn't exist yet.
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:4.57
+    profiles: ["lake"]
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-lakehouse}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        wshell() { echo "$$1" | timeout 60 weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888; }
+        for i in $$(seq 1 30); do
+          if wshell "s3.bucket.list" > /tmp/buckets 2>&1; then break; fi
+          sleep 2
+        done
+        if grep -qw "$$S3_BUCKET" /tmp/buckets; then
+          echo "bucket $$S3_BUCKET exists"
+        else
+          wshell "s3.bucket.create -name $$S3_BUCKET"
+          wshell "s3.bucket.list" | grep -qw "$$S3_BUCKET"
+          echo "bucket $$S3_BUCKET created"
+        fi
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+
+  # Iceberg REST catalog (the Apache Iceberg reference server). Table metadata pointers live
+  # in a SQLite file on a volume; data and metadata files live in SeaweedFS.
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    container_name: contextforge-iceberg-rest
+    profiles: ["lake"]
+    # The image's default user can't write to a freshly created named volume.
+    user: root
+    environment:
+      CATALOG_URI: jdbc:sqlite:file:/var/lib/iceberg/catalog.db
+      CATALOG_WAREHOUSE: s3://${S3_BUCKET:-lakehouse}/warehouse
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      CATALOG_S3_ACCESS__KEY__ID: ${S3_ACCESS_KEY:-contextforge}
+      CATALOG_S3_SECRET__ACCESS__KEY: ${S3_SECRET_KEY:-contextforge-secret}
+      AWS_REGION: us-east-1
+    ports:
+      - "${ICEBERG_REST_PORT:-8181}:8181"
+    volumes:
+      - icebergcatalog:/var/lib/iceberg
+    depends_on:
+      seaweedfs-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
   # --- Coming in later phases -----------------------------------------------------------
-  # Phase 2  redpanda, redpanda-console, debezium (Kafka Connect), minio, iceberg-rest
+  # Phase 2  bronze sink (Kafka -> Iceberg) and policy-doc watcher, both on the app image
   # Phase 3  dbt runs inside the dagster image against DuckDB + Iceberg
   # Phase 4  ollama (nomic-embed-text + small LLM); LanceDB is embedded, no service
   # Phase 5  mcp-server
@@ -72,3 +248,6 @@ services:
 
 volumes:
   pgdata:
+  kafkadata:
+  seaweeddata:
+  icebergcatalog:

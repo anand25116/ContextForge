@@ -13,7 +13,21 @@ from pathlib import Path
 from types import FrameType
 
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 
+from contextforge.cdc.connector import (
+    CONNECTOR_NAME,
+    ConnectClient,
+    ConnectError,
+    connector_config,
+    connector_state,
+    ensure_cdc_role,
+    failure_trace,
+    slot_lag,
+    topic_for,
+    wait_for,
+    wait_until_running,
+)
 from contextforge.config import load_settings
 from contextforge.db import connect, init_db
 from contextforge.ingest.download import KaggleCredentialsError, fetch_olist
@@ -139,6 +153,55 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_register_cdc(args: argparse.Namespace) -> int:
+    cdc = load_settings().cdc
+    dbname = str(conninfo_to_dict(args.database_url).get("dbname") or "postgres")
+    with connect(args.database_url) as conn:
+        ensure_cdc_role(conn, cdc.user, cdc.password)
+    client = ConnectClient(args.connect_url)
+    try:
+        wait_for(client.ping, f"Kafka Connect at {args.connect_url}", args.timeout)
+        client.put_config(
+            CONNECTOR_NAME,
+            connector_config(
+                host=cdc.database_host,
+                port=cdc.database_port,
+                dbname=dbname,
+                user=cdc.user,
+                password=cdc.password,
+            ),
+        )
+        wait_until_running(client, CONNECTOR_NAME, args.timeout)
+    except ConnectError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Connector {CONNECTOR_NAME} RUNNING; topics {topic_for('<table>')}")
+    return 0
+
+
+def cmd_cdc_status(args: argparse.Namespace) -> int:
+    client = ConnectClient(args.connect_url)
+    try:
+        status = client.status(CONNECTOR_NAME)
+    except OSError as exc:
+        print(f"error: Kafka Connect unreachable at {args.connect_url}: {exc}", file=sys.stderr)
+        return 1
+    with connect(args.database_url) as conn:
+        lag = slot_lag(conn)
+    state = connector_state(status) if status else "NOT REGISTERED"
+    print(f"connector {CONNECTOR_NAME}: {state}")
+    if status and state == "FAILED":
+        print(failure_trace(status))
+    if lag is None:
+        print("replication slot: missing")
+    else:
+        active, behind = lag
+        print(f"replication slot: {'active' if active else 'inactive'}, {behind} bytes behind")
+    for table in SHOP_TABLES:
+        print(f"  {topic_for(table)}")
+    return 0 if state == "RUNNING" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     settings = load_settings()
     parser = argparse.ArgumentParser(prog="contextforge", description=__doc__)
@@ -178,6 +241,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="show shop row counts and replay progress")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("register-cdc", help="create the Debezium role and connector for shop")
+    p.add_argument("--connect-url", default=settings.cdc.connect_url)
+    p.add_argument("--timeout", type=float, default=180.0, help="seconds to wait for Connect")
+    p.set_defaults(func=cmd_register_cdc)
+
+    p = sub.add_parser("cdc-status", help="show connector state and replication slot lag")
+    p.add_argument("--connect-url", default=settings.cdc.connect_url)
+    p.set_defaults(func=cmd_cdc_status)
     return parser
 
 

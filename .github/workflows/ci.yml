@@ -58,15 +58,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate compose file
-        run: docker compose config --quiet
+        run: docker compose --profile load --profile sim --profile lake config --quiet
       - name: Build app image
         run: docker build -t contextforge:dev .
-      - name: Smoke test the stack end to end
+      - name: Start the stack (Postgres, Kafka, Debezium, Kafka UI, SeaweedFS, Iceberg REST)
         run: |
           mkdir -p data && chmod 777 data
-          docker compose up -d --wait postgres
+          docker compose --profile lake up -d --wait --wait-timeout 300
+      - name: Load, start CDC, replay
+        run: |
           docker compose --profile load run --rm --entrypoint sh loader -c \
-            "contextforge generate-sample --orders 200 && contextforge load-olist && contextforge simulate --fast && contextforge status"
+            "contextforge generate-sample --orders 200 && contextforge load-olist \
+             && contextforge register-cdc && contextforge simulate --fast \
+             && contextforge status && contextforge cdc-status"
+      - name: Every shop change reached Kafka
+        run: bash scripts/ci/check_cdc.sh
+      - name: Lakehouse services answer
+        run: |
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 3 http://localhost:8181/v1/config
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 3 -o /dev/null http://localhost:8080/
+      - name: Service logs
+        if: failure()
+        run: docker compose --profile lake logs --no-color --tail 200
       - name: Tear down
         if: always()
-        run: docker compose --profile load down --volumes
+        run: docker compose --profile load --profile lake down --volumes
