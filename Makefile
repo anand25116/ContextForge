@@ -11,8 +11,11 @@ install: ## Create .venv and install the package with dev tools
 up: ## Start Postgres
 	$(COMPOSE) up -d postgres
 
+up-lake: ## Start Postgres, Kafka, Debezium, Kafka UI, SeaweedFS and the Iceberg catalog
+	$(COMPOSE) --profile lake up -d --wait
+
 down: ## Stop everything (keeps data volumes)
-	$(COMPOSE) --profile load --profile sim down
+	$(COMPOSE) --profile load --profile sim --profile lake down
 
 download: ## Download the Olist dataset from Kaggle into data/raw/olist
 	$(PY)/contextforge download-olist
@@ -32,6 +35,12 @@ backfill: ## Replay all history as fast as possible (host CLI)
 status: ## Show shop row counts and replay progress
 	$(PY)/contextforge status
 
+cdc: ## Register the Debezium connector for the shop schema (run before simulate)
+	$(COMPOSE) --profile load run --rm loader register-cdc
+
+cdc-status: ## Show connector state and replication slot lag
+	$(COMPOSE) --profile load run --rm loader cdc-status
+
 lint: ## Ruff + mypy
 	$(PY)/ruff check .
 	$(PY)/ruff format --check .
@@ -47,4 +56,5 @@ test: ## Unit tests
 test-all: ## Unit + integration tests (needs CONTEXTFORGE_TEST_DATABASE_URL)
 	$(PY)/pytest
 
-.PHONY: help install up down download sample load simulate backfill status lint fmt test test-all
+.PHONY: help install up up-lake down download sample load simulate backfill status cdc cdc-status \
+	lint fmt test test-all
