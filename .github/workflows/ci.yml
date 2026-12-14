@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv pip install -e '.[dev]'
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: contextforge
+          POSTGRES_PASSWORD: contextforge
+          POSTGRES_DB: contextforge_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U contextforge"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CONTEXTFORGE_TEST_DATABASE_URL: postgresql://contextforge:contextforge@localhost:5432/contextforge_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv pip install -e '.[dev]'
+      - name: Unit + integration tests
+        run: pytest --cov=contextforge --cov-report=term-missing
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose config --quiet
+      - name: Build app image
+        run: docker build -t contextforge:dev .
+      - name: Smoke test the stack end to end
+        run: |
+          mkdir -p data && chmod 777 data
+          docker compose up -d --wait postgres
+          docker compose --profile load run --rm --entrypoint sh loader -c \
+            "contextforge generate-sample --orders 200 && contextforge load-olist && contextforge simulate --fast && contextforge status"
+      - name: Tear down
+        if: always()
+        run: docker compose --profile load down --volumes

@@ -1,0 +1,74 @@
+# ContextForge local stack. Everything is free and runs on your machine.
+#
+#   docker compose up -d postgres                 # Phase 1: the operational database
+#   docker compose --profile load run --rm loader # load Olist CSVs from ./data/raw/olist
+#   docker compose --profile sim up -d simulator  # replay orders as live traffic
+#
+# Services for later phases are listed at the bottom and get added as each phase lands.
+
+name: contextforge
+
+x-app: &app
+  build: .
+  image: contextforge:dev
+  environment:
+    DATABASE_URL: postgresql://${POSTGRES_USER:-contextforge}:${POSTGRES_PASSWORD:-contextforge}@postgres:5432/${POSTGRES_DB:-contextforge}
+  volumes:
+    - ./data:/app/data
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: contextforge-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-contextforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-contextforge}
+      POSTGRES_DB: ${POSTGRES_DB:-contextforge}
+    # Logical decoding is on from day one so Debezium (Phase 2) can attach without a restart.
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Same DDL that `contextforge init-db` applies; Postgres runs it on first boot only.
+      - ./src/contextforge/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # One-shot: create schemas, COPY the Olist CSVs, seed shop reference data.
+  loader:
+    <<: *app
+    profiles: ["load"]
+    command: ["load-olist"]
+
+  # Long-running: replays Olist history into the shop schema (1 simulated hour per second).
+  simulator:
+    <<: *app
+    profiles: ["sim"]
+    command: ["simulate", "--speed", "${SIM_SPEED:-3600}", "--tick", "1"]
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+  # --- Coming in later phases -----------------------------------------------------------
+  # Phase 2  redpanda, redpanda-console, debezium (Kafka Connect), minio, iceberg-rest
+  # Phase 3  dbt runs inside the dagster image against DuckDB + Iceberg
+  # Phase 4  ollama (nomic-embed-text + small LLM); LanceDB is embedded, no service
+  # Phase 5  mcp-server
+  # Phase 6  dagster-webserver, dagster-daemon
+
+volumes:
+  pgdata:
